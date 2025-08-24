@@ -1,0 +1,515 @@
+const express = require('express');
+const cors = require('cors');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const rateLimit = require('express-rate-limit');
+const helmet = require('helmet');
+require('dotenv').config();
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key';
+
+// Middleware
+app.use(helmet());
+app.use(cors());
+app.use(express.json());
+
+// Rate limiting
+const limiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 100 // limit each IP to 100 requests per windowMs
+});
+app.use(limiter);
+
+// In-memory database (replace with actual database in production)
+const users = new Map();
+const sessions = new Map();
+const affirmations = new Map();
+const exercises = new Map();
+
+// Initialize sample data
+const initializeData = () => {
+  // Sample breathing exercises
+  const sampleExercises = [
+    {
+      id: '1',
+      name: '4-7-8 å‘¼å¸æ³•',
+      description: 'ç¼“è§£ç„¦è™‘çš„ç»å…¸å‘¼å¸æŠ€å·§',
+      duration: 240, // 4 minutes
+      pattern: { inhale: 4, hold: 7, exhale: 8 },
+      mood: ['stressed', 'anxious'],
+      difficulty: 'beginner'
+    },
+    {
+      id: '2', 
+      name: 'æ–¹å½¢å‘¼å¸',
+      description: 'å¹³è¡¡èº«å¿ƒçš„å‡åŒ€å‘¼å¸',
+      duration: 300, // 5 minutes
+      pattern: { inhale: 4, hold: 4, exhale: 4, pause: 4 },
+      mood: ['general', 'focused'],
+      difficulty: 'beginner'
+    },
+    {
+      id: '3',
+      name: 'æ·±åº¦æ”¾æ¾å‘¼å¸',
+      description: 'æ·±å±‚æ”¾æ¾å’Œå†¥æƒ³',
+      duration: 600, // 10 minutes
+      pattern: { inhale: 6, hold: 2, exhale: 8 },
+      mood: ['tired', 'overwhelmed'],
+      difficulty: 'intermediate'
+    }
+  ];
+
+  sampleExercises.forEach(exercise => exercises.set(exercise.id, exercise));
+
+  // Sample affirmations
+  const sampleAffirmations = [
+    { id: '1', text: 'æˆ‘å€¼å¾—æ‹¥æœ‰å†…å¿ƒçš„å¹³é™å’Œå¿«ä¹', category: 'self-worth', active: true },
+    { id: '2', text: 'æ¯ä¸€æ¬¡å‘¼å¸éƒ½è®©æˆ‘æ›´åŠ æ”¾æ¾å’Œä¸“æ³¨', category: 'breathing', active: true },
+    { id: '3', text: 'æˆ‘æœ‰èƒ½åŠ›åº”å¯¹ç”Ÿæ´»ä¸­çš„æŒ‘æˆ˜', category: 'confidence', active: true },
+    { id: '4', text: 'æ­¤åˆ»çš„æˆ‘å°±å¾ˆå¥½ï¼Œæˆ‘æŽ¥çº³çŽ°åœ¨çš„è‡ªå·±', category: 'acceptance', active: true },
+    { id: '5', text: 'æˆ‘é€‰æ‹©ç”¨çˆ±å’Œå–„æ„å¯¹å¾…è‡ªå·±', category: 'self-compassion', active: true }
+  ];
+
+  sampleAffirmations.forEach(affirmation => affirmations.set(affirmation.id, affirmation));
+};
+
+initializeData();
+
+// Auth middleware
+const authenticateToken = (req, res, next) => {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+
+  if (!token) {
+    return res.status(401).json({ error: 'Access token required' });
+  }
+
+  jwt.verify(token, JWT_SECRET, (err, user) => {
+    if (err) return res.status(403).json({ error: 'Invalid token' });
+    req.user = user;
+    next();
+  });
+};
+
+// Helper functions
+const generateId = () => Date.now().toString() + Math.random().toString(36).substr(2);
+
+const calculateStreak = (sessions) => {
+  if (!sessions.length) return 0;
+  
+  const today = new Date().toDateString();
+  const sortedSessions = sessions.sort((a, b) => new Date(b.date) - new Date(a.date));
+  
+  let streak = 0;
+  let currentDate = new Date();
+  
+  for (let session of sortedSessions) {
+    const sessionDate = new Date(session.date).toDateString();
+    const expectedDate = currentDate.toDateString();
+    
+    if (sessionDate === expectedDate) {
+      streak++;
+      currentDate.setDate(currentDate.getDate() - 1);
+    } else {
+      break;
+    }
+  }
+  
+  return streak;
+};
+
+// Routes
+
+// User Registration
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    const { email, password, name, timezone = 'UTC' } = req.body;
+
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email and password required' });
+    }
+
+    // Check if user exists
+    for (let [id, user] of users) {
+      if (user.email === email) {
+        return res.status(400).json({ error: 'User already exists' });
+      }
+    }
+
+    const hashedPassword = await bcrypt.hash(password, 10);
+    const userId = generateId();
+    
+    const user = {
+      id: userId,
+      email,
+      name: name || email.split('@')[0],
+      password: hashedPassword,
+      timezone,
+      preferences: {
+        notifications: true,
+        affirmations: true,
+        reminderTimes: ['09:00', '15:00', '21:00'],
+        preferredExerciseDuration: 300
+      },
+      createdAt: new Date().toISOString(),
+      sessions: [],
+      totalMinutes: 0
+    };
+
+    users.set(userId, user);
+
+    const token = jwt.sign({ userId, email }, JWT_SECRET, { expiresIn: '7d' });
+
+    res.status(201).json({
+      message: 'User created successfully',
+      token,
+      user: {
+        id: userId,
+        email,
+        name: user.name,
+        preferences: user.preferences
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// User Login
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { email, password } = req.body;
+
+    let foundUser = null;
+    for (let [id, user] of users) {
+      if (user.email === email) {
+        foundUser = user;
+        break;
+      }
+    }
+
+    if (!foundUser) {
+      return res.status(400).json({ error: 'Invalid credentials' });
+    }
+
+    const isMatch = await bcrypt.compare(password, foundUser.password);
+    if (!isMatch) {
+      return res.status(400).json({ error: 'Invalid credentials' });
+    }
+
+    const token = jwt.sign({ userId: foundUser.id, email }, JWT_SECRET, { expiresIn: '7d' });
+
+    res.json({
+      message: 'Login successful',
+      token,
+      user: {
+        id: foundUser.id,
+        email: foundUser.email,
+        name: foundUser.name,
+        preferences: foundUser.preferences
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Get User Profile & Dashboard Data
+app.get('/api/user/profile', authenticateToken, (req, res) => {
+  try {
+    const user = users.get(req.user.userId);
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const streak = calculateStreak(user.sessions);
+    const totalSessions = user.sessions.length;
+    const averageSessionLength = totalSessions > 0 ? user.totalMinutes / totalSessions : 0;
+
+    res.json({
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        preferences: user.preferences
+      },
+      stats: {
+        currentStreak: streak,
+        totalMinutes: user.totalMinutes,
+        totalSessions,
+        averageSessionLength: Math.round(averageSessionLength)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Update User Preferences
+app.put('/api/user/preferences', authenticateToken, (req, res) => {
+  try {
+    const user = users.get(req.user.userId);
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const { notifications, affirmations, reminderTimes, preferredExerciseDuration } = req.body;
+
+    user.preferences = {
+      ...user.preferences,
+      ...(notifications !== undefined && { notifications }),
+      ...(affirmations !== undefined && { affirmations }),
+      ...(reminderTimes && { reminderTimes }),
+      ...(preferredExerciseDuration && { preferredExerciseDuration })
+    };
+
+    users.set(req.user.userId, user);
+
+    res.json({
+      message: 'Preferences updated successfully',
+      preferences: user.preferences
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Get Breathing Exercises
+app.get('/api/exercises', authenticateToken, (req, res) => {
+  try {
+    const { mood, difficulty } = req.query;
+    let filteredExercises = Array.from(exercises.values());
+
+    if (mood) {
+      filteredExercises = filteredExercises.filter(ex => 
+        ex.mood.includes(mood.toLowerCase())
+      );
+    }
+
+    if (difficulty) {
+      filteredExercises = filteredExercises.filter(ex => 
+        ex.difficulty === difficulty.toLowerCase()
+      );
+    }
+
+    res.json(filteredExercises);
+  } catch (error) {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Get Specific Exercise
+app.get('/api/exercises/:id', authenticateToken, (req, res) => {
+  try {
+    const exercise = exercises.get(req.params.id);
+    if (!exercise) {
+      return res.status(404).json({ error: 'Exercise not found' });
+    }
+    res.json(exercise);
+  } catch (error) {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Record Breathing Session
+app.post('/api/sessions', authenticateToken, (req, res) => {
+  try {
+    const { exerciseId, duration, completedAt, mood, notes } = req.body;
+
+    if (!exerciseId || !duration) {
+      return res.status(400).json({ error: 'Exercise ID and duration required' });
+    }
+
+    const user = users.get(req.user.userId);
+    const exercise = exercises.get(exerciseId);
+    
+    if (!user || !exercise) {
+      return res.status(404).json({ error: 'User or exercise not found' });
+    }
+
+    const sessionId = generateId();
+    const session = {
+      id: sessionId,
+      exerciseId,
+      exerciseName: exercise.name,
+      duration: Math.round(duration),
+      completedAt: completedAt || new Date().toISOString(),
+      date: new Date().toISOString().split('T')[0], // YYYY-MM-DD format
+      mood,
+      notes
+    };
+
+    user.sessions.push(session);
+    user.totalMinutes += Math.round(duration / 60); // Convert seconds to minutes
+
+    users.set(req.user.userId, user);
+
+    const newStreak = calculateStreak(user.sessions);
+
+    res.status(201).json({
+      message: 'Session recorded successfully',
+      session,
+      newStats: {
+        currentStreak: newStreak,
+        totalMinutes: user.totalMinutes,
+        totalSessions: user.sessions.length
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Get Session History
+app.get('/api/sessions', authenticateToken, (req, res) => {
+  try {
+    const { limit = 10, offset = 0 } = req.query;
+    const user = users.get(req.user.userId);
+    
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const sortedSessions = user.sessions
+      .sort((a, b) => new Date(b.completedAt) - new Date(a.completedAt))
+      .slice(parseInt(offset), parseInt(offset) + parseInt(limit));
+
+    res.json({
+      sessions: sortedSessions,
+      total: user.sessions.length
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Get Daily Affirmation
+app.get('/api/affirmations/daily', authenticateToken, (req, res) => {
+  try {
+    const user = users.get(req.user.userId);
+    if (!user || !user.preferences.affirmations) {
+      return res.status(404).json({ error: 'Affirmations disabled or user not found' });
+    }
+
+    // Get today's affirmation (consistent for the same day)
+    const today = new Date().toISOString().split('T')[0];
+    const activeAffirmations = Array.from(affirmations.values()).filter(a => a.active);
+    
+    if (activeAffirmations.length === 0) {
+      return res.status(404).json({ error: 'No affirmations available' });
+    }
+
+    // Use date as seed for consistent daily affirmation
+    const dayHash = today.split('-').reduce((a, b) => parseInt(a) + parseInt(b), 0);
+    const todaysAffirmation = activeAffirmations[dayHash % activeAffirmations.length];
+
+    res.json({
+      affirmation: todaysAffirmation,
+      date: today
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Get All Affirmations (Admin)
+app.get('/api/affirmations', authenticateToken, (req, res) => {
+  try {
+    const allAffirmations = Array.from(affirmations.values());
+    res.json(allAffirmations);
+  } catch (error) {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// AI Suggestions (Placeholder - integrate with OpenAI)
+app.post('/api/ai/suggestions', authenticateToken, async (req, res) => {
+  try {
+    const { mood, recentSessions, preferences } = req.body;
+    const user = users.get(req.user.userId);
+    
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    // Placeholder AI logic (replace with actual OpenAI integration)
+    const suggestions = {
+      mindfulness: [],
+      mentalHealth: [],
+      diet: []
+    };
+
+    // Simple rule-based suggestions
+    if (mood === 'stressed') {
+      suggestions.mindfulness.push('Try the 4-7-8 breathing technique to calm your nervous system');
+      suggestions.mentalHealth.push('Consider taking a 5-minute walk outside for fresh air');
+      suggestions.diet.push('Stay hydrated - stress can lead to dehydration');
+    } else if (mood === 'tired') {
+      suggestions.mindfulness.push('Deep relaxation breathing can help restore energy');
+      suggestions.mentalHealth.push('Ensure you are getting 7-8 hours of sleep');
+      suggestions.diet.push('Consider having a light, protein-rich snack');
+    } else {
+      suggestions.mindfulness.push('Regular practice builds resilience - great job staying consistent!');
+      suggestions.mentalHealth.push('Mindfulness practice is a form of self-care');
+      suggestions.diet.push('Balanced meals support both physical and mental wellbeing');
+    }
+
+    res.json({
+      suggestions,
+      generatedAt: new Date().toISOString(),
+      basedOn: { mood, sessionCount: user.sessions.length }
+    });
+
+    // TODO: Integrate with OpenAI API
+    /*
+    const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+    const completion = await openai.chat.completions.create({
+      messages: [
+        {
+          role: "system",
+          content: "You are a mindfulness and wellness coach. Provide personalized suggestions."
+        },
+        {
+          role: "user", 
+          content: `User mood: ${mood}, Recent sessions: ${recentSessions}, Preferences: ${JSON.stringify(preferences)}`
+        }
+      ],
+      model: "gpt-3.5-turbo",
+      max_tokens: 200
+    });
+    */
+
+  } catch (error) {
+    res.status(500).json({ error: 'Server error generating suggestions' });
+  }
+});
+
+// Health check
+app.get('/api/health', (req, res) => {
+  res.json({ 
+    status: 'OK', 
+    timestamp: new Date().toISOString(),
+    uptime: process.uptime(),
+    users: users.size,
+    exercises: exercises.size,
+    affirmations: affirmations.size
+  });
+});
+
+// Error handling middleware
+app.use((err, req, res, next) => {
+  console.error(err.stack);
+  res.status(500).json({ error: 'Something went wrong!' });
+});
+
+// 404 handler
+app.use((req, res) => {
+  res.status(404).json({ error: 'Route not found' });
+});
+
+app.listen(PORT, () => {
+  console.log(`ðŸ§˜â€â™€ï¸ å°å°æ°§æ°”åŒ… API server running on port ${PORT}`);
+  console.log(`ðŸ“Š Health check: http://localhost:${PORT}/api/health`);
+});
